@@ -585,11 +585,21 @@ func (r *replicator) syncLabels(target string, p *plan) error {
 	return nil
 }
 
+// journalAliases lists the legacy name-keyed journal files syncReleases may
+// adopt under the canonical lock. A dry run must not merge or remove them, so
+// it passes none.
+func (r *replicator) journalAliases(target, fullName string) []string {
+	if r.dryRun {
+		return nil
+	}
+	return []string{target, strings.ToLower(target), fullName}
+}
+
 func (r *replicator) syncReleases(target string, p *plan) error {
 	// Open the destination journal once for the whole release sync, keyed by
 	// repository ID so every spelling of the target shares it; legacy
 	// name-keyed journals are adopted under the same lock.
-	journal, err := openJournal(r.cacheDir, p.targetID, target, strings.ToLower(target), p.targetFullName)
+	journal, err := openJournal(r.cacheDir, p.targetID, r.journalAliases(target, p.targetFullName)...)
 	if err != nil {
 		return err
 	}
@@ -859,6 +869,22 @@ func (r *replicator) syncAssets(target string, src, dst release) error {
 					if findErr != nil || !ok || known[found.ID] {
 						return fmt.Errorf("stage asset %s as %q: %w (the upload outcome is unknown; a rerun reads the release before writing again)", a.Name, name, err)
 					}
+					// The fresh listing did not contain this asset, but a foreign
+					// upload could have raced onto our random staged name. Adopt
+					// only bytes the source proves; otherwise the journal entry
+					// would authorise the next run to delete the foreign asset.
+					// A 2xx response that describes this upload (ID set, matching
+					// name) proves the asset is ours even when its size or digest
+					// check failed, so an interrupted starter still stays
+					// journal-proven for the rerun to replace.
+					if uploaded.ID == 0 || uploaded.Name != name {
+						if verErr := r.verifyStaged(target, found, digest); verErr != nil {
+							if delErr := journal.del(dst.ID, a.Name); delErr != nil {
+								return fmt.Errorf("stage asset %s as %q: the name is occupied by different bytes and nothing was deleted, and the journal entry could not be cleared either (%v; verify: %v; upload: %w)", a.Name, name, delErr, verErr, err)
+							}
+							return fmt.Errorf("stage asset %s as %q: the name is occupied by different bytes and nothing was deleted (verify: %v; upload: %w)", a.Name, name, verErr, err)
+						}
+					}
 					fmt.Fprintf(os.Stderr, "    Asset %s reached %q despite the upload error.\n", a.Name, name)
 					uploaded = found
 				}
@@ -891,6 +917,10 @@ func (r *replicator) syncAssets(target string, src, dst release) error {
 // canonical asset carries the right bytes: there is nothing left for it to
 // protect, so it is removed and its entry cleared. Failures are warnings — the
 // entry stays (deleting it would orphan the asset) and the next run retries.
+// Ownership is the journal entry plus the staged-name shape only, so a foreign
+// asset that exactly re-occupied the random staged name would be collected too:
+// shortcut: 4 random bytes in the staged name; upgrade to a longer nonce if
+// re-occupation becomes plausible.
 func (r *replicator) retireStaged(target string, releaseID int64, name string, existing map[string]asset, journal *assetJournal) {
 	entry, ok := journal.get(releaseID, name)
 	if !ok {

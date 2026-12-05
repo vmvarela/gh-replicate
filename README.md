@@ -21,6 +21,7 @@ It does not touch issues, pull requests, discussions, wikis, permissions, secret
 - `git-lfs` 3.8.1 or newer in `PATH` — required only when the source contains Git LFS pointers.
 - A destination repository that already exists and that you can write to. Changing its default branch and disabling its Actions needs administration write access.
 - github.com only. GitHub Enterprise Server and cross-instance replication are not supported.
+- Cache locking uses OS file locks, unsupported on plan9 and other non-Unix/non-Windows systems, so the tool refuses to run there.
 
 ## Install
 

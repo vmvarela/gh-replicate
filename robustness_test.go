@@ -693,8 +693,11 @@ func (inv *inventory) serve(w http.ResponseWriter, req *http.Request) {
 		if mode == "starter" {
 			a.body, a.state = "", "starter"
 		}
+		if mode == "foreign" {
+			a.body = "foreign"
+		}
 		inv.assets = append(inv.assets, a)
-		if mode == "lost" {
+		if mode == "lost" || mode == "foreign" {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
@@ -867,6 +870,55 @@ func TestLostUploadResponseIsReconciled(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireOnlyAsset(t, inv, "binary", "abc")
+}
+
+// A foreign upload that races onto our random staged name must not be adopted:
+// the journal entry would then authorise the next run to delete it. The entry
+// is cleared instead, so the rerun leaves the foreign asset untouched.
+func TestForeignUploadAtStagedNameIsNotAdopted(t *testing.T) {
+	inv := newInventory(t, invAsset{id: 1, name: "binary", body: "xyz"})
+	inv.fail["upload"] = "foreign"
+	err := inv.replicator().syncAssets("a/b", binarySource(), inv.release())
+	if err == nil || !strings.Contains(err.Error(), "different bytes") {
+		t.Fatalf("expected a different-bytes occupancy error, got %v", err)
+	}
+	foreign := ""
+	for _, a := range inv.assets {
+		if a.body == "foreign" {
+			foreign = a.name
+		}
+	}
+	if foreign == "" {
+		t.Fatalf("foreign asset was not created: %+v", inv.assets)
+	}
+	if body, ok := inv.body(foreign); !ok || body != "foreign" {
+		t.Fatalf("foreign asset body %q present=%v, want it preserved", body, ok)
+	}
+	j, err := openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := j.get(1, "binary"); ok {
+		t.Fatal("journal entry survived the refused adoption; the next run would delete the foreign asset")
+	}
+	j.Close()
+
+	// The rerun must report the unclaimed staged-looking leftover and leave it
+	// alone instead of collecting it.
+	out := captureStderr(t, func() {
+		if err := inv.replicator().syncAssets("a/b", binarySource(), inv.release()); err != nil {
+			t.Error(err)
+		}
+	})
+	if !strings.Contains(out, foreign) || !strings.Contains(out, "no journal entry") {
+		t.Fatalf("missing unclaimed-staged warning for %q in %q", foreign, out)
+	}
+	if body, ok := inv.body(foreign); !ok || body != "foreign" {
+		t.Fatalf("foreign asset body %q present=%v, want it untouched by the rerun", body, ok)
+	}
+	if body, ok := inv.body("binary"); !ok || body != "abc" {
+		t.Fatalf("canonical body %q present=%v, want the new bytes", body, ok)
+	}
 }
 
 func TestRenameFailureRecoversOnRerun(t *testing.T) {

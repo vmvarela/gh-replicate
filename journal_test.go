@@ -14,6 +14,20 @@ func journalPath(cacheDir, key string) string {
 		fmt.Sprintf("%x.json", sha256.Sum256([]byte(key))))
 }
 
+// A dry run must not adopt or remove legacy journal files, so it passes no
+// aliases to openJournal.
+func TestJournalAliasesSkippedOnDryRun(t *testing.T) {
+	r := &replicator{}
+	got := strings.Join(r.journalAliases("Owner/Repo", "owner/Repo"), ",")
+	if want := "Owner/Repo,owner/repo,owner/Repo"; got != want {
+		t.Fatalf("aliases %q, want %q", got, want)
+	}
+	r.dryRun = true
+	if got := r.journalAliases("Owner/Repo", "owner/Repo"); len(got) != 0 {
+		t.Fatalf("dry-run aliases %v, want none", got)
+	}
+}
+
 func TestJournalStoresAndClearsEntries(t *testing.T) {
 	dir := t.TempDir()
 	j, err := openJournal(dir, 0)
