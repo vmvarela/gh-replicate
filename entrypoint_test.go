@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +129,7 @@ func fakeGitHubAPI(t *testing.T, labelSet []label, writable bool, defaultBranch 
 		case strings.HasPrefix(req.URL.Path, "/repos/"):
 			payload := map[string]any{
 				"id":             testRepoID(strings.TrimPrefix(req.URL.Path, "/repos/")),
+				"full_name":      strings.TrimPrefix(req.URL.Path, "/repos/"),
 				"description":    "replicated",
 				"default_branch": defaultBranch,
 			}
@@ -245,10 +248,11 @@ func TestRunLeavesDestinationUntouchedWhenPreflightFails(t *testing.T) {
 }
 
 // testRepoID derives a stable ID from a repository name so that separate fake
-// servers agree on identity, the way GitHub does.
+// servers agree on identity, the way GitHub does. Repository names are
+// case-insensitive on GitHub, so Owner/Repo and owner/repo share one ID.
 func testRepoID(name string) int64 {
 	h := fnv.New64a()
-	if _, err := h.Write([]byte(name)); err != nil {
+	if _, err := h.Write([]byte(strings.ToLower(name))); err != nil {
 		panic(err)
 	}
 	return int64(h.Sum64() >> 1)
@@ -801,5 +805,360 @@ func TestSyncGitRestoresActionsAfterFailedPush(t *testing.T) {
 				t.Fatalf("Actions writes = %v, want disable then enable", *actionBodies)
 			}
 		})
+	}
+}
+
+// resumeFake is a stateful fake serving both sides of a run: the source has
+// one release with one asset, the destination starts empty, and the first
+// asset rename can be failed so a run crashes right after staging.
+type resumeFake struct {
+	releases   []release
+	bodies     map[int64]string
+	uploads    int
+	failRename bool
+	nextID     int64
+}
+
+func newResumeFake() *resumeFake {
+	return &resumeFake{bodies: map[int64]string{}, nextID: 10}
+}
+
+func (s *resumeFake) sourceReleases() []release {
+	return []release{{ID: 1, TagName: "v1", Name: "one", Assets: []asset{{
+		ID: 100, Name: "binary", Size: 3, State: "uploaded",
+		Digest: assetDigest("abc"), URL: "https://api.github.com/srcasset",
+	}}}}
+}
+
+func (s *resumeFake) serve(t *testing.T, w http.ResponseWriter, req *http.Request) {
+	t.Helper()
+	p := req.URL.Path
+	lower := strings.ToLower(p)
+	isTarget := strings.Contains(lower, "bob/destination")
+	writeJSON := func(v any) {
+		if err := json.NewEncoder(w).Encode(v); err != nil {
+			t.Error(err)
+		}
+	}
+	switch {
+	case p == "/user":
+		fmt.Fprint(w, `{"login":"user"}`)
+	case p == "/srcasset":
+		fmt.Fprint(w, "abc")
+	case strings.HasPrefix(p, "/asset/"):
+		id, err := strconv.ParseInt(strings.TrimPrefix(p, "/asset/"), 10, 64)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		body, ok := s.bodies[id]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, body)
+	case strings.HasSuffix(p, "/actions/permissions"):
+		fmt.Fprint(w, `{"enabled":false}`)
+	case strings.HasSuffix(p, "/topics"):
+		if req.Method == http.MethodGet {
+			fmt.Fprint(w, `{"names":[]}`)
+		} else {
+			fmt.Fprint(w, `{}`)
+		}
+	case strings.HasSuffix(p, "/labels") && req.Method == http.MethodGet:
+		fmt.Fprint(w, `[]`)
+	case strings.HasSuffix(p, "/releases/latest"):
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"message":"Not Found"}`)
+	case strings.HasSuffix(p, "/assets") && req.Method == http.MethodPost:
+		name := req.URL.Query().Get("name")
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		s.uploads++
+		s.nextID++
+		a := asset{
+			ID: s.nextID, Name: name, Size: int64(len(body)), State: "uploaded",
+			Digest: assetDigest(string(body)), URL: fmt.Sprintf("https://api.github.com/asset/%d", s.nextID),
+		}
+		s.bodies[a.ID] = string(body)
+		if len(s.releases) == 0 {
+			t.Error("upload before the release was created")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s.releases[0].Assets = append(s.releases[0].Assets, a)
+		writeJSON(a)
+	case strings.HasSuffix(p, "/assets") && req.Method == http.MethodGet:
+		if len(s.releases) == 0 {
+			t.Error("asset listing before the release was created")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		writeJSON(s.releases[0].Assets)
+	case strings.HasSuffix(p, "/releases") && req.Method == http.MethodPost:
+		var rel release
+		if err := json.NewDecoder(req.Body).Decode(&rel); err != nil {
+			t.Error(err)
+		}
+		rel.ID = 1
+		s.releases = append(s.releases, rel)
+		writeJSON(rel)
+	case strings.HasSuffix(p, "/releases") && req.Method == http.MethodGet:
+		if isTarget {
+			writeJSON(s.releases)
+		} else {
+			writeJSON(s.sourceReleases())
+		}
+	case strings.Contains(p, "/releases/assets/") && req.Method == http.MethodPatch:
+		id, err := strconv.ParseInt(path.Base(p), 10, 64)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var upd struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&upd); err != nil {
+			t.Error(err)
+		}
+		if s.failRename {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"message":"rename failed"}`)
+			return
+		}
+		for i := range s.releases {
+			for j := range s.releases[i].Assets {
+				if s.releases[i].Assets[j].ID != id {
+					continue
+				}
+				for _, other := range s.releases[i].Assets {
+					if other.ID != id && other.Name == upd.Name {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						fmt.Fprint(w, `{"message":"already_exists"}`)
+						return
+					}
+				}
+				s.releases[i].Assets[j].Name = upd.Name
+				fmt.Fprint(w, `{}`)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	case strings.Contains(p, "/releases/assets/") && req.Method == http.MethodDelete:
+		id, err := strconv.ParseInt(path.Base(p), 10, 64)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for i := range s.releases {
+			for j, a := range s.releases[i].Assets {
+				if a.ID == id {
+					s.releases[i].Assets = append(s.releases[i].Assets[:j], s.releases[i].Assets[j+1:]...)
+					delete(s.bodies, id)
+					fmt.Fprint(w, `{}`)
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	case strings.Contains(p, "/releases/") && req.Method == http.MethodPatch:
+		id, err := strconv.ParseInt(path.Base(p), 10, 64)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var upd release
+		if err := json.NewDecoder(req.Body).Decode(&upd); err != nil {
+			t.Error(err)
+		}
+		for i := range s.releases {
+			if s.releases[i].ID != id {
+				continue
+			}
+			if upd.TagName != "" {
+				s.releases[i].TagName = upd.TagName
+			}
+			s.releases[i].Name = upd.Name
+			s.releases[i].Body = upd.Body
+			s.releases[i].Draft = upd.Draft
+			s.releases[i].Prerelease = upd.Prerelease
+			writeJSON(s.releases[i])
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	case strings.HasPrefix(p, "/repos/") && req.Method == http.MethodGet:
+		full := "alice/source"
+		if isTarget {
+			full = "bob/destination"
+		}
+		writeJSON(map[string]any{
+			"id": testRepoID(full), "full_name": full,
+			"description": "replicated", "default_branch": "main",
+		})
+	case strings.HasPrefix(p, "/repos/") && req.Method == http.MethodPatch && strings.Count(p, "/") == 3:
+		fmt.Fprint(w, `{}`)
+	default:
+		t.Errorf("unexpected request: %s %s", req.Method, p)
+		w.WriteHeader(http.StatusNotImplemented)
+	}
+}
+
+// stubResumeRun wires both sides to one resumeFake and the git seams to the
+// local fixtures, tolerating any spelling of the repository names.
+func stubResumeRun(t *testing.T, f gitFixture, st *resumeFake) {
+	t.Helper()
+	seamStub(t)
+	server := fakeServer(t, func(w http.ResponseWriter, req *http.Request) { st.serve(t, w, req) })
+	s := fakeSide(t, server, "token")
+	newSide = func(role, account string, timeout time.Duration) (side, error) { return s, nil }
+	gitRemote = func(ownerRepo string) string {
+		switch {
+		case strings.EqualFold(ownerRepo, sourceRepo):
+			return f.source
+		case strings.EqualFold(ownerRepo, targetRepo):
+			return f.destination
+		}
+		t.Errorf("unexpected repository %q", ownerRepo)
+		return ""
+	}
+}
+
+// A run crashed at the rename with the destination typed Bob/Destination; the
+// rerun spells it owner-style, must resume from the same journal — the staged
+// asset is reused, not uploaded again — and must leave exactly one canonical
+// journal file behind.
+func TestRunResumesCaseVariantDestinationFromOneJournal(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	f := newGitFixture(t)
+	st := newResumeFake()
+	st.failRename = true
+	stubResumeRun(t, f, st)
+
+	captureStderr(t, func() {
+		err := run([]string{"alice/source", "Bob/Destination"})
+		if err == nil || !strings.Contains(err.Error(), "rename failed") {
+			t.Errorf("first run error = %v, want the injected rename failure", err)
+		}
+	})
+	if st.uploads != 1 || len(st.releases) != 1 || len(st.releases[0].Assets) != 1 {
+		t.Fatalf("after the crash: uploads=%d releases=%+v, want one upload and one staged asset", st.uploads, st.releases)
+	}
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetID := testRepoID(targetRepo)
+	j, err := openJournal(cacheDir, targetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := j.get(1, "binary"); !ok {
+		t.Fatal("the crashed run left no journal entry")
+	}
+	j.Close()
+
+	st.failRename = false
+	out := captureStderr(t, func() {
+		if err := run([]string{"alice/source", "bob/destination"}); err != nil {
+			t.Errorf("rerun: %v", err)
+		}
+	})
+	if !strings.Contains(out, "Replication complete") {
+		t.Fatalf("missing completion message: %q", out)
+	}
+	if st.uploads != 1 {
+		t.Fatalf("uploads = %d, want the staged asset reused without a second upload", st.uploads)
+	}
+	if len(st.releases) != 1 || len(st.releases[0].Assets) != 1 || st.releases[0].Assets[0].Name != "binary" || st.releases[0].Assets[0].Size != 3 {
+		t.Fatalf("final assets %+v, want one renamed binary asset", st.releases)
+	}
+	files, err := filepath.Glob(filepath.Join(cacheDir, "gh-replicate", "staged-v1", "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("journal files = %v, want exactly one canonical journal", files)
+	}
+	j, err = openJournal(cacheDir, targetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if _, ok := j.get(1, "binary"); ok {
+		t.Fatal("journal entry survived the successful resume")
+	}
+}
+
+// A full run with releases holds the destination lock and the journal lock at
+// the same time without deadlocking, and finishes the replication.
+func TestRunWithReleasesCompletesWithBothLocksHeld(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	f := newGitFixture(t)
+	st := newResumeFake()
+	stubResumeRun(t, f, st)
+
+	out := captureStderr(t, func() {
+		if err := run([]string{sourceRepo, targetRepo}); err != nil {
+			t.Errorf("run: %v", err)
+		}
+	})
+	if !strings.Contains(out, "Replication complete") {
+		t.Fatalf("missing completion message: %q", out)
+	}
+	if st.uploads != 1 || len(st.releases) != 1 || len(st.releases[0].Assets) != 1 || st.releases[0].Assets[0].Name != "binary" {
+		t.Fatalf("uploads=%d releases=%+v, want one replicated binary asset", st.uploads, st.releases)
+	}
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := openJournal(cacheDir, testRepoID(targetRepo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if _, ok := j.get(1, "binary"); ok {
+		t.Fatal("journal entry survived the completed run")
+	}
+}
+
+// Two sources replicating into one destination must serialize on the
+// destination lock: the second run fails with the lock error until the first
+// holder releases it, then succeeds.
+func TestRunsIntoOneDestinationSerialize(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	f := newGitFixture(t)
+	labels := []label{{Name: "bug", Color: "d73a4a"}}
+	sourceURL, _, _, _ := fakeGitHubAPI(t, labels, false, "main", true)
+	targetURL, _, _, _ := fakeGitHubAPI(t, nil, true, "main", true)
+	stubRun(t, sourceURL, targetURL, f)
+
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockPath := destinationLockPath(cacheDir, testRepoID(targetRepo))
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	held, err := openCacheLock(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = run([]string{sourceRepo, targetRepo})
+	if err == nil || !strings.Contains(err.Error(), "another replication may be running") {
+		t.Fatalf("concurrent run error = %v, want the destination lock error", err)
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{sourceRepo, targetRepo}); err != nil {
+		t.Fatalf("rerun after the lock was released: %v", err)
 	}
 }

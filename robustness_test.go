@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -477,6 +476,10 @@ func TestAtomicPushIgnoresInheritedConfig(t *testing.T) {
 func TestCorruptDownloadPreservesExistingAsset(t *testing.T) {
 	writes := 0
 	r := fakeAPI(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/assets") {
+			fmt.Fprint(w, `[{"id":2,"name":"binary","size":3,"digest":"sha256:old","url":"https://api.github.com/dest"}]`)
+			return
+		}
 		if req.Method != http.MethodGet {
 			writes++
 		}
@@ -520,8 +523,10 @@ func TestMissingDigestsPreserveAsset(t *testing.T) {
 	var methods []string
 	r := fakeAPI(t, func(w http.ResponseWriter, req *http.Request) {
 		methods = append(methods, req.Method+" "+req.URL.Path)
-		switch req.URL.Path {
-		case "/source", "/dest":
+		switch {
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/assets"):
+			fmt.Fprint(w, `[{"id":2,"name":"binary","size":3,"url":"https://api.github.com/dest"}]`)
+		case req.URL.Path == "/source", req.URL.Path == "/dest":
 			fmt.Fprint(w, "abc")
 		default:
 			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
@@ -532,7 +537,7 @@ func TestMissingDigestsPreserveAsset(t *testing.T) {
 	if err := r.syncAssets("a/b", src, dst); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"GET /source", "GET /dest"}
+	want := []string{"GET /repos/a/b/releases/1/assets", "GET /source", "GET /dest"}
 	if !reflect.DeepEqual(methods, want) {
 		t.Fatalf("requests %v, want %v", methods, want)
 	}
@@ -643,6 +648,10 @@ func (inv *inventory) serve(w http.ResponseWriter, req *http.Request) {
 		fmt.Fprint(w, inv.source)
 	case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/dest/"):
 		inv.log = append(inv.log, "GET "+req.URL.Path)
+		if inv.take("verify") == "fail" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		id, err := strconv.ParseInt(strings.TrimPrefix(req.URL.Path, "/dest/"), 10, 64)
 		if err != nil {
 			inv.t.Fatal(err)
@@ -655,6 +664,11 @@ func (inv *inventory) serve(w http.ResponseWriter, req *http.Request) {
 		fmt.Fprint(w, a.body)
 	case req.Method == http.MethodGet && req.URL.Path == assetsPath:
 		inv.log = append(inv.log, "GET assets")
+		if inv.take("assets") == "gone" {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"Not Found"}`)
+			return
+		}
 		list := []map[string]any{}
 		for _, a := range inv.assets {
 			list = append(list, inv.assetJSON(a))
@@ -774,12 +788,13 @@ func TestReplacementStagesBeforeDeleting(t *testing.T) {
 	if err := r.syncAssets("a/b", binarySource(), inv.release()); err != nil {
 		t.Fatal(err)
 	}
-	if len(inv.log) != 3 || !strings.HasPrefix(inv.log[0], "POST binary"+stagedSuffix) ||
-		inv.log[1] != "DELETE 1" || !strings.HasSuffix(inv.log[2], "=> binary") {
-		t.Fatalf("requests %v, want a staged upload, then the delete, then the rename", inv.log)
+	if len(inv.log) != 4 || inv.log[0] != "GET assets" ||
+		!strings.HasPrefix(inv.log[1], "POST binary"+stagedSuffix) ||
+		inv.log[2] != "DELETE 1" || !strings.HasSuffix(inv.log[3], "=> binary") {
+		t.Fatalf("requests %v, want the re-read, then a staged upload, then the delete, then the rename", inv.log)
 	}
 	requireOnlyAsset(t, inv, "binary", "abc")
-	j, err := openJournal(inv.cacheDir, "a/b")
+	j, err := openJournal(inv.cacheDir, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -813,9 +828,12 @@ func TestFailedUploadKeepsPreviousAsset(t *testing.T) {
 	}
 }
 
-// A starter left by an interrupted upload is not the only copy, but the tool
-// no longer deletes it: an orphan is safer than a wrong deletion.
-func TestStarterUploadIsLeftAndRerunSucceeds(t *testing.T) {
+// A starter left by an interrupted upload is journal-proven ours. The first
+// run fails on the unverifiable starter without deleting anything; the rerun
+// proves the starter differs from the fresh source bytes and replaces it, so
+// no orphan is left behind. Crash safety is preserved: nothing is removed
+// before the verified replacement bytes exist.
+func TestStarterUploadIsReplacedAndRerunSucceeds(t *testing.T) {
 	inv := newInventory(t, invAsset{id: 1, name: "binary", body: "xyz"})
 	inv.fail["upload"] = "starter"
 	if err := inv.replicator().syncAssets("a/b", binarySource(), inv.release()); err == nil {
@@ -825,22 +843,20 @@ func TestStarterUploadIsLeftAndRerunSucceeds(t *testing.T) {
 		t.Fatalf("assets %+v, want the previous one plus an empty starter", inv.assets)
 	}
 
-	// The second run must never delete the only full copy before the new one is
-	// verified; the starter simply stays behind.
+	// The rerun must never delete the only full copy before the new one is
+	// verified; the starter is replaced only because the journal proves it is
+	// ours and its bytes provably differ from the source.
 	if err := inv.replicator().syncAssets("a/b", binarySource(), inv.release()); err != nil {
 		t.Fatal(err)
 	}
-	if body, ok := inv.body("binary"); !ok || body != "abc" {
-		t.Fatalf("canonical body %q present=%v, want the new bytes", body, ok)
+	requireOnlyAsset(t, inv, "binary", "abc")
+	j, err := openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var starters int
-	for _, a := range inv.assets {
-		if a.state == "starter" {
-			starters++
-		}
-	}
-	if len(inv.assets) != 2 || starters != 1 {
-		t.Fatalf("assets %+v, want the canonical plus the orphaned starter", inv.assets)
+	defer j.Close()
+	if _, ok := j.get(1, "binary"); ok {
+		t.Fatal("journal entry survived the recovery")
 	}
 }
 
@@ -870,9 +886,10 @@ func TestRenameFailureRecoversOnRerun(t *testing.T) {
 	requireOnlyAsset(t, inv, "binary", "abc")
 }
 
-// When the source asset changes between runs, the staged copy no longer
-// verifies against the new digest. It may be the only full copy, so it stays.
-func TestStagedCopyIsKeptWhenTheSourceChanges(t *testing.T) {
+// When the source asset changes between runs, the staged copy provably differs
+// from the freshly downloaded source bytes. The journal proves it is ours, so
+// it is replaced instead of kept: only the renamed canonical copy survives.
+func TestStagedCopyIsReplacedWhenTheSourceChanges(t *testing.T) {
 	inv := newInventory(t, invAsset{id: 1, name: "binary", body: "xyz"})
 	inv.fail["rename"] = "fail"
 	if err := inv.replicator().syncAssets("a/b", binarySource(), inv.release()); err == nil {
@@ -886,17 +903,14 @@ func TestStagedCopyIsKeptWhenTheSourceChanges(t *testing.T) {
 	if err := inv.replicator().syncAssets("a/b", binarySourceBytes("abd"), inv.release()); err != nil {
 		t.Fatal(err)
 	}
-	if body, ok := inv.body("binary"); !ok || body != "abd" {
-		t.Fatalf("canonical body %q present=%v, want the new bytes", body, ok)
+	requireOnlyAsset(t, inv, "binary", "abd")
+	j, err := openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var kept int
-	for _, a := range inv.assets {
-		if a.body == "abc" && strings.HasPrefix(a.name, "binary"+stagedSuffix) {
-			kept++
-		}
-	}
-	if kept != 1 {
-		t.Fatalf("assets %+v, want the earlier staged copy preserved", inv.assets)
+	defer j.Close()
+	if _, ok := j.get(1, "binary"); ok {
+		t.Fatal("journal entry survived the replacement")
 	}
 }
 
@@ -963,8 +977,13 @@ func TestUnjournaledStagedLookingAssetIsNotTouched(t *testing.T) {
 		invAsset{id: 1, name: "binary", body: "xyz"},
 		invAsset{id: 2, name: foreign, body: "abc"},
 	)
-	if err := inv.replicator().syncAssets("a/b", binarySource(), inv.release()); err != nil {
-		t.Fatal(err)
+	out := captureStderr(t, func() {
+		if err := inv.replicator().syncAssets("a/b", binarySource(), inv.release()); err != nil {
+			t.Error(err)
+		}
+	})
+	if !strings.Contains(out, foreign) || !strings.Contains(out, "no journal entry") {
+		t.Fatalf("missing unproven-staged warning in %q", out)
 	}
 	if body, ok := inv.body(foreign); !ok || body != "abc" {
 		t.Fatalf("staged-looking asset body %q present=%v, want it untouched", body, ok)
@@ -1004,12 +1023,10 @@ func TestDestinationOnlyAssetSurvivesReplacement(t *testing.T) {
 // staged assets are ours.
 func TestCorruptJournalStopsReplacement(t *testing.T) {
 	inv := newInventory(t, invAsset{id: 1, name: "binary", body: "xyz"})
-	dir := filepath.Join(inv.cacheDir, "gh-replicate", "staged-v1")
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(journalPath(inv.cacheDir, repoIDKey(0))), 0700); err != nil {
 		t.Fatal(err)
 	}
-	name := fmt.Sprintf("%x.json", sha256.Sum256([]byte("a/b")))
-	if err := os.WriteFile(filepath.Join(dir, name), []byte("{"), 0600); err != nil {
+	if err := os.WriteFile(journalPath(inv.cacheDir, repoIDKey(0)), []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	err := inv.replicator().syncAssets("a/b", binarySource(), inv.release())
@@ -1028,18 +1045,23 @@ func TestDestinationDigestSkipsDownload(t *testing.T) {
 	calls := 0
 	r := fakeAPI(t, func(w http.ResponseWriter, req *http.Request) {
 		calls++
-		if req.URL.Path != "/source" {
+		switch {
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/assets"):
+			fmt.Fprint(w, `[{"id":2,"name":"binary","size":3,"digest":"`+assetDigest("abc")+`","url":"https://api.github.com/dest"}]`)
+		case req.URL.Path == "/source":
+			fmt.Fprint(w, "abc")
+		default:
 			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
 		}
-		fmt.Fprint(w, "abc")
 	})
 	src := release{Assets: []asset{{Name: "binary", Size: 3, URL: "https://api.github.com/source"}}}
 	dst := release{ID: 1, Assets: []asset{{ID: 2, Name: "binary", Size: 3, Digest: assetDigest("abc"), URL: "https://api.github.com/dest"}}}
 	if err := r.syncAssets("a/b", src, dst); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 {
-		t.Fatalf("destination was downloaded %d times", calls-1)
+	// The re-read plus the source download: the destination is never fetched.
+	if calls != 2 {
+		t.Fatalf("issued %d requests, want the re-read and the source only", calls)
 	}
 }
 
@@ -1047,6 +1069,8 @@ func TestDestinationReadErrorPreservesAsset(t *testing.T) {
 	writes := 0
 	r := fakeAPI(t, func(w http.ResponseWriter, req *http.Request) {
 		switch {
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/assets"):
+			fmt.Fprint(w, `[{"id":2,"name":"binary","size":3,"url":"https://api.github.com/dest"}]`)
 		case req.Method == http.MethodGet && req.URL.Path == "/source":
 			fmt.Fprint(w, "abc")
 		case req.Method == http.MethodGet && req.URL.Path == "/dest":
@@ -1063,5 +1087,190 @@ func TestDestinationReadErrorPreservesAsset(t *testing.T) {
 	}
 	if writes != 0 {
 		t.Fatalf("failed comparison caused %d writes", writes)
+	}
+}
+
+// The preflight snapshot said the canonical asset was wrong, but it was fixed
+// externally before the re-read: nothing is uploaded, and the vanished staged
+// copy is not deleted — only its now-purposeless journal entry is cleared.
+func TestExternallyFixedCanonicalSparesVanishedStaged(t *testing.T) {
+	inv := newInventory(t, invAsset{id: 1, name: "binary", body: "abc"})
+	r := inv.replicator()
+	j, err := openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.set(1, "binary", journalEntry{Staged: "binary.gh-replicate-deadbeef"}); err != nil {
+		t.Fatal(err)
+	}
+	j.Close()
+	stale := release{ID: 1, Assets: []asset{{ID: 1, Name: "binary", Size: 3, Digest: assetDigest("xyz"), URL: "https://api.github.com/dest/1"}}}
+
+	if err := r.syncAssets("a/b", binarySource(), stale); err != nil {
+		t.Fatal(err)
+	}
+	if len(inv.log) != 1 || inv.log[0] != "GET assets" {
+		t.Fatalf("requests %v, want only the re-read: no upload, no delete, no rename", inv.log)
+	}
+	if body, ok := inv.body("binary"); !ok || body != "abc" {
+		t.Fatalf("canonical body %q present=%v, want it untouched", body, ok)
+	}
+	j, err = openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if _, ok := j.get(1, "binary"); ok {
+		t.Fatal("stale journal entry for the vanished staged copy was not cleared")
+	}
+}
+
+// The snapshot said the canonical asset was wrong, but the re-read shows it is
+// correct while a journal-proven staged copy still exists: the staged copy is
+// collected instead of renamed over, and its entry is cleared.
+func TestCanonicalAppearedCorrectRemovesProvenStaged(t *testing.T) {
+	inv := newInventory(t,
+		invAsset{id: 1, name: "binary", body: "abc"},
+		invAsset{id: 11, name: "binary.gh-replicate-00112233", body: "abc"},
+	)
+	r := inv.replicator()
+	j, err := openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.set(1, "binary", journalEntry{Staged: "binary.gh-replicate-00112233"}); err != nil {
+		t.Fatal(err)
+	}
+	j.Close()
+	stale := release{ID: 1, Assets: []asset{{ID: 1, Name: "binary", Size: 3, Digest: assetDigest("xyz"), URL: "https://api.github.com/dest/1"}}}
+
+	if err := r.syncAssets("a/b", binarySource(), stale); err != nil {
+		t.Fatal(err)
+	}
+	if len(inv.log) != 2 || inv.log[0] != "GET assets" || inv.log[1] != "DELETE 11" {
+		t.Fatalf("requests %v, want the re-read and the staged deletion, no rename", inv.log)
+	}
+	if body, ok := inv.body("binary"); !ok || body != "abc" {
+		t.Fatalf("canonical body %q present=%v, want it untouched", body, ok)
+	}
+	if _, ok := inv.body("binary.gh-replicate-00112233"); ok {
+		t.Fatalf("journal-proven staged copy survived: %+v", inv.assets)
+	}
+	j, err = openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if _, ok := j.get(1, "binary"); ok {
+		t.Fatal("journal entry survived the collection")
+	}
+}
+
+// The release vanished between the snapshot and the re-read: the run stops
+// with a rerun hint and the journal is left untouched.
+func TestReleaseRecreatedDuringRefreshAbortsRerun(t *testing.T) {
+	inv := newInventory(t, invAsset{id: 1, name: "binary", body: "xyz"})
+	inv.fail["assets"] = "gone"
+	r := inv.replicator()
+	j, err := openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.set(1, "binary", journalEntry{Staged: "binary.gh-replicate-00112233"}); err != nil {
+		t.Fatal(err)
+	}
+	j.Close()
+
+	err = r.syncAssets("a/b", binarySource(), inv.release())
+	if err == nil || !strings.Contains(err.Error(), "release changed during replication") || !strings.Contains(err.Error(), "rerun") {
+		t.Fatalf("error = %v, want a rerun hint", err)
+	}
+	if len(inv.log) != 1 || inv.log[0] != "GET assets" {
+		t.Fatalf("requests %v, want only the failed re-read", inv.log)
+	}
+	j, err = openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	entry, ok := j.get(1, "binary")
+	if !ok || entry.Staged != "binary.gh-replicate-00112233" {
+		t.Fatalf("journal entry %+v present=%v, want it untouched", entry, ok)
+	}
+}
+
+// An ambiguous staged verification — the staged bytes cannot be fetched —
+// aborts the asset without deleting anything: the staged copy and its journal
+// entry, the only ownership proof, both stay.
+func TestAmbiguousStagedVerificationKeepsEntryAndAsset(t *testing.T) {
+	inv := newInventory(t, invAsset{id: 11, name: "binary.gh-replicate-00112233", body: "abc"})
+	inv.omitDigest = true
+	inv.fail["verify"] = "fail"
+	r := inv.replicator()
+	j, err := openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.set(1, "binary", journalEntry{Staged: "binary.gh-replicate-00112233"}); err != nil {
+		t.Fatal(err)
+	}
+	j.Close()
+
+	err = r.syncAssets("a/b", binarySource(), inv.release())
+	if err == nil || !strings.Contains(err.Error(), "left in place") {
+		t.Fatalf("error = %v, want an ambiguous-verification abort", err)
+	}
+	if body, ok := inv.body("binary.gh-replicate-00112233"); !ok || body != "abc" {
+		t.Fatalf("staged body %q present=%v, want it kept", body, ok)
+	}
+	j, err = openJournal(inv.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if _, ok := j.get(1, "binary"); !ok {
+		t.Fatal("journal entry was lost on an ambiguous failure")
+	}
+}
+
+// Journal entries for releases that no longer exist in the destination are
+// pruned at the top of syncReleases; entries for live releases survive.
+func TestDeadReleaseJournalEntriesArePruned(t *testing.T) {
+	r := fakeAPI(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet {
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+		}
+		fmt.Fprint(w, `{"id":1,"tag_name":"v1"}`)
+	})
+	j, err := openJournal(r.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.set(99, "orphan", journalEntry{Staged: "orphan.gh-replicate-00112233"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.set(1, "keep", journalEntry{Staged: "keep.gh-replicate-00112233"}); err != nil {
+		t.Fatal(err)
+	}
+	j.Close()
+
+	p := &plan{
+		sourceReleases: []release{{TagName: "v1"}},
+		targetReleases: []release{{ID: 1, TagName: "v1"}},
+	}
+	if err := r.syncReleases("a/b", p); err != nil {
+		t.Fatal(err)
+	}
+
+	j, err = openJournal(r.cacheDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if _, ok := j.get(99, "orphan"); ok {
+		t.Fatal("dead-release entry survived pruning")
+	}
+	if _, ok := j.get(1, "keep"); !ok {
+		t.Fatal("live-release entry was pruned")
 	}
 }
