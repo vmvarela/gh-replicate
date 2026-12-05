@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,20 +25,9 @@ type lfsAux struct {
 // commands (init, config, symbolic-ref) and so needs no PATH. The transfer
 // commands run through lfsSideEnv instead.
 func lfsAuxEnv(root string) []string {
-	env := []string{
-		"HOME=" + root, "USERPROFILE=" + root, "XDG_CONFIG_HOME=" + filepath.Join(root, "xdg"),
-		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_TERMINAL_PROMPT=0",
-		"GIT_ATTR_NOSYSTEM=1", "LC_ALL=C",
-	}
-	if runtime.GOOS == "windows" {
-		// Windows env names are case-insensitive: one spelling only.
-		for _, k := range []string{"SystemRoot", "ComSpec"} {
-			if v := os.Getenv(k); v != "" {
-				env = append(env, k+"="+v)
-			}
-		}
-	}
-	return env
+	env := gitEnvBase(root, filepath.Join(root, "xdg"))
+	env = append(env, "USERPROFILE="+root)
+	return append(env, windowsGitEnv()...)
 }
 
 func (a *lfsAux) run(ctx context.Context, args ...string) error {
@@ -170,33 +158,22 @@ var lfsEndpoint = func(ownerRepo string) string {
 // profile (proxy/CA) that the existing git fetch already honors are preserved
 // deliberately, so users behind a proxy or custom CA keep working.
 func lfsSideEnv(root, token, path string) []string {
-	env := []string{
-		"HOME=" + root, "USERPROFILE=" + root, "XDG_CONFIG_HOME=" + filepath.Join(root, "xdg"),
-		"GH_CONFIG_DIR=" + filepath.Join(root, "gh"),
-		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_TERMINAL_PROMPT=0",
-		"GIT_ATTR_NOSYSTEM=1", "LC_ALL=C",
-	}
+	env := gitEnvBase(root, filepath.Join(root, "xdg"))
+	env = append(env, "USERPROFILE="+root, "GH_CONFIG_DIR="+filepath.Join(root, "gh"))
 	if path != "" {
 		env = append(env, "PATH="+path)
 	}
 	if token != "" {
 		env = append(env, "GH_TOKEN="+token)
 	}
-	// Preserve both spellings: proxies conventionally honor lowercase, and the
-	// previous gitEnv inherited everything, so dropping one would regress.
+	// Preserve both spellings: proxies conventionally honor lowercase, and
+	// dropping one would regress users behind a proxy or custom CA.
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "GIT_SSL_CAINFO", "SSL_CERT_FILE"} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
 	}
-	if runtime.GOOS == "windows" {
-		for _, k := range []string{"SystemRoot", "ComSpec"} {
-			if v := os.Getenv(k); v != "" {
-				env = append(env, k+"="+v)
-			}
-		}
-	}
-	return env
+	return append(env, windowsGitEnv()...)
 }
 
 // lfsCmd builds a git command in the aux bare for one side, with the side's

@@ -119,28 +119,44 @@ type gitRef struct{ Name, ID string }
 
 var gitObjectIDRE = regexp.MustCompile(`\A([0-9a-f]{40}|[0-9a-f]{64})\z`)
 
-// localGitEnv is a minimal environment for local-only git commands (no network
-// or credentials), isolated from inherited config and GIT_* overrides so the
-// user's or parent's configuration cannot change what the scan reads.
-func localGitEnv() []string {
-	env := []string{
-		"HOME=" + os.TempDir(),
-		"XDG_CONFIG_HOME=" + filepath.Join(os.TempDir(), "gh-replicate-xdg"),
-		"PATH=" + os.Getenv("PATH"),
+// gitEnvBase is the isolation shared by every git child: the caller's private
+// HOME and XDG config dir, no system or global config, no prompts, C locale.
+// Callers append only the extras their launch path needs (PATH, USERPROFILE,
+// GH_CONFIG_DIR, GH_TOKEN, proxy/CA variables).
+func gitEnvBase(home, xdg string) []string {
+	return []string{
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + xdg,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_ATTR_NOSYSTEM=1",
 		"LC_ALL=C",
 	}
-	if runtime.GOOS == "windows" {
-		for _, k := range []string{"SystemRoot", "ComSpec"} {
-			if v := os.Getenv(k); v != "" {
-				env = append(env, k+"="+v)
-			}
+}
+
+// windowsGitEnv preserves the two variables git needs on Windows. On other
+// platforms it returns nil.
+func windowsGitEnv() []string {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	var env []string
+	for _, k := range []string{"SystemRoot", "ComSpec"} {
+		if v := os.Getenv(k); v != "" {
+			env = append(env, k+"="+v)
 		}
 	}
 	return env
+}
+
+// localGitEnv is a minimal environment for local-only git commands (no network
+// or credentials), isolated from inherited config and GIT_* overrides so the
+// user's or parent's configuration cannot change what the scan reads.
+func localGitEnv() []string {
+	env := gitEnvBase(os.TempDir(), filepath.Join(os.TempDir(), "gh-replicate-xdg"))
+	env = append(env, "PATH="+os.Getenv("PATH"))
+	return append(env, windowsGitEnv()...)
 }
 
 // scanGitCommand builds a local-only git command with the cache lock inherited
