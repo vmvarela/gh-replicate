@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cli/go-gh/v2/pkg/api"
@@ -174,7 +175,7 @@ func run(args []string) error {
 	if host != "github.com" {
 		return errors.New("only github.com is supported; set GH_HOST=github.com")
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := interruptContext()
 	defer cancel()
 	src, err := newSide("source", *sourceAccount, *timeout)
 	if err != nil {
@@ -222,6 +223,13 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "Replication complete.")
 	}
 	return nil
+}
+
+// interruptContext stops the run on Ctrl-C or SIGTERM. SIGTERM is what kill,
+// docker stop, timeout(1) and CI cancellation send; without it the children
+// inherited from ctx keep running and hold the cache lock.
+func interruptContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
 // newSide resolves one side's credentials without touching the active account,
