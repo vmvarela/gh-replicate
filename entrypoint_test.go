@@ -771,3 +771,35 @@ func TestRunPassesAccountFlagsToSides(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncGitRestoresActionsAfterFailedPush(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dryRun=%v", dryRun), func(t *testing.T) {
+			f := newGitFixture(t)
+			seamStub(t)
+			url, _, _, actionBodies := fakeGitHubAPI(t, nil, true, "main", true)
+			s := fakeSide(t, url, "token")
+			gitRemote = func(repo string) string {
+				if repo == sourceRepo {
+					return f.source
+				}
+				return filepath.Join(t.TempDir(), "missing.git")
+			}
+			r := &replicator{source: s, target: s, ctx: context.Background(), timeout: time.Minute, dryRun: dryRun}
+
+			if err := r.syncGit(sourceRepo, targetRepo); err == nil || !strings.Contains(err.Error(), "push refs") {
+				t.Fatalf("syncGit error = %v, want a push failure", err)
+			}
+			want := 2 // disable then re-enable
+			if dryRun {
+				want = 0 // r.call never performs the PUT in a dry run
+			}
+			if len(*actionBodies) != want {
+				t.Fatalf("Actions writes = %v, want %d", *actionBodies, want)
+			}
+			if !dryRun && ((*actionBodies)[0] != "{\"enabled\":false}\n" || (*actionBodies)[1] != "{\"enabled\":true}\n") {
+				t.Fatalf("Actions writes = %v, want disable then enable", *actionBodies)
+			}
+		})
+	}
+}

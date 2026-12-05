@@ -316,24 +316,36 @@ func (r *replicator) verifyIdentities() error {
 // disableActions stops the destination from starting workflows when the push
 // lands. The push itself cannot be suppressed, so a failure here is reported and
 // never prevents the replication.
-func (r *replicator) disableActions(target string) {
+func (r *replicator) disableActions(target string) (disabled bool) {
 	var permissions struct {
 		Enabled bool `json:"enabled"`
 	}
 	if err := r.call(r.target, "GET", "repos/"+target+"/actions/permissions", nil, &permissions); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: could not check whether GitHub Actions are enabled in %s (%v), so this push may start its workflows. Check them in Settings > Actions > General > Actions permissions.\n", target, err)
-		return
+		return false
 	}
 	if !permissions.Enabled {
-		return
+		return false
 	}
 	if err := r.call(r.target, "PUT", "repos/"+target+"/actions/permissions", jsonBody(map[string]bool{"enabled": false}), nil); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: GitHub Actions are enabled in %s and could not be disabled (%v), so this replication can start its workflows. Disable them manually: Settings > Actions > General > Actions permissions > Disable actions > Save.\n", target, err)
+		return false
+	}
+	if r.dryRun {
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "Disabled GitHub Actions in %s for a passive mirror.\n", target)
+	return true
+}
+
+// enableActions undoes disableActions when the push fails, so a rejected push
+// does not leave the destination's workflows off.
+func (r *replicator) enableActions(target string) {
+	if err := r.call(r.target, "PUT", "repos/"+target+"/actions/permissions", jsonBody(map[string]bool{"enabled": true}), nil); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: GitHub Actions were disabled in %s and could not be re-enabled (%v). Re-enable them in Settings > Actions > General > Actions permissions.\n", target, err)
 		return
 	}
-	if !r.dryRun {
-		fmt.Fprintf(os.Stderr, "Disabled GitHub Actions in %s for a passive mirror.\n", target)
-	}
+	fmt.Fprintf(os.Stderr, "Re-enabled GitHub Actions in %s after the failed push.\n", target)
 }
 
 func (r *replicator) preflight(source, target string) (*plan, error) {
@@ -494,9 +506,13 @@ func (r *replicator) syncGit(source, target string) error {
 		}
 	}
 
-	r.disableActions(target)
+	disabled := r.disableActions(target)
 	fmt.Fprintf(os.Stderr, "  Pushing branches and tags to %s...\n", target)
-	return r.pushRefs(aux, target)
+	err = r.pushRefs(aux, target)
+	if err != nil && disabled {
+		r.enableActions(target)
+	}
+	return err
 }
 
 // pushRefs publishes the snapshot with the same isolated per-side environment
