@@ -704,3 +704,70 @@ func TestRunComponentsSelection(t *testing.T) {
 		}
 	}
 }
+
+// loginServer serves the preflight endpoints for one side and reports the
+// login as the requested account. Only read-only requests are expected.
+func loginServer(t *testing.T, login string) string {
+	t.Helper()
+	return fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			t.Errorf("unexpected write: %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch {
+		case req.URL.Path == "/user":
+			fmt.Fprintf(w, `{"login":%q}`, login)
+		case strings.HasSuffix(req.URL.Path, "/actions/permissions"):
+			fmt.Fprint(w, `{"enabled":true}`)
+		case strings.HasSuffix(req.URL.Path, "/topics"):
+			fmt.Fprint(w, `{"names":[]}`)
+		case strings.HasSuffix(req.URL.Path, "/labels"):
+			fmt.Fprint(w, `[]`)
+		case strings.HasSuffix(req.URL.Path, "/releases/latest"):
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"Not Found"}`)
+		case strings.HasSuffix(req.URL.Path, "/releases"):
+			fmt.Fprint(w, `[]`)
+		case strings.HasPrefix(req.URL.Path, "/repos/"):
+			fmt.Fprintf(w, `{"id":%d,"description":"","default_branch":"main"}`,
+				testRepoID(strings.TrimPrefix(req.URL.Path, "/repos/")))
+		default:
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+		}
+	})
+}
+
+func TestRunPassesAccountFlagsToSides(t *testing.T) {
+	t.Setenv("GH_HOST", "github.com")
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"flags set", []string{"--source-account", "alice", "--target-account", "bob"}, []string{"source=alice", "target=bob"}},
+		{"flags omitted", nil, []string{"source=", "target="}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seamStub(t)
+			src := fakeSide(t, loginServer(t, "alice"), "source-token")
+			dst := fakeSide(t, loginServer(t, "bob"), "target-token")
+			var got []string
+			newSide = func(role, account string, _ time.Duration) (side, error) {
+				got = append(got, role+"="+account)
+				if role == "source" {
+					return src, nil
+				}
+				return dst, nil
+			}
+			args := append([]string{"--components", "labels"}, tc.args...)
+			args = append(args, sourceRepo, targetRepo)
+			if err := run(args); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("newSide calls = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
