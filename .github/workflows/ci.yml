@@ -12,8 +12,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.4'
           cache: true
@@ -30,14 +30,17 @@ jobs:
   lfs-integration:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.4'
           cache: true
       - name: Install Git LFS 3.8.1
         run: |
           curl -sSLo git-lfs.tar.gz https://github.com/git-lfs/git-lfs/releases/download/v3.8.1/git-lfs-linux-amd64-v3.8.1.tar.gz
+          curl -sSLo sha256sums.asc https://github.com/git-lfs/git-lfs/releases/download/v3.8.1/sha256sums.asc
+          # signed release checksums; entry names the upstream tarball, saved locally as git-lfs.tar.gz
+          grep ' \*git-lfs-linux-amd64-v3.8.1.tar.gz$' sha256sums.asc | sed 's/git-lfs-linux-amd64-v3.8.1.tar.gz/git-lfs.tar.gz/' | sha256sum -c -
           tar -xzf git-lfs.tar.gz
           echo "$PWD/git-lfs-3.8.1" >> "$GITHUB_PATH"
           git lfs version
@@ -60,8 +63,8 @@ jobs:
           - goos: windows
             goarch: arm64
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.4'
       - name: Cross-compile extension
@@ -77,8 +80,8 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.4'
       - name: Test cache and OS locking
