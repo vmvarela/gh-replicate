@@ -138,6 +138,10 @@ type plan struct {
 var repoPart = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 var nextLink = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 
+// errOffHostLink reports a pagination link that would steer the authenticated
+// GET away from GitHub.
+var errOffHostLink = errors.New("pagination next link points off github.com")
+
 // gitRemote is the URL the bare clone and its destination remote use.
 var gitRemote = func(ownerRepo string) string { return "https://github.com/" + ownerRepo + ".git" }
 
@@ -341,7 +345,14 @@ func (r *replicator) disableActions(target string) (disabled bool) {
 // enableActions undoes disableActions when the push fails, so a rejected push
 // does not leave the destination's workflows off.
 func (r *replicator) enableActions(target string) {
-	if err := r.call(r.target, "PUT", "repos/"+target+"/actions/permissions", jsonBody(map[string]bool{"enabled": true}), nil); err != nil {
+	// A SIGTERM or Ctrl-C cancels r.ctx while the push fails, and the restore
+	// must not ride that context or it would always fail; dry runs still skip
+	// the write because the clone keeps r.dryRun.
+	clone := *r
+	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+	defer cancel()
+	clone.ctx = ctx
+	if err := clone.call(r.target, "PUT", "repos/"+target+"/actions/permissions", jsonBody(map[string]bool{"enabled": true}), nil); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: GitHub Actions were disabled in %s and could not be re-enabled (%v). Re-enable them in Settings > Actions > General > Actions permissions.\n", target, err)
 		return
 	}
@@ -604,6 +615,10 @@ func (r *replicator) syncReleases(target string, p *plan) error {
 
 const stagedSuffix = ".gh-replicate-"
 
+// boundedStaging replaces the source name when the suffix would not fit; its
+// fixed length keeps every candidate within maxAssetName.
+const boundedStaging = "gh-replicate-"
+
 // maxAssetName is conservative: GitHub rejects overlong asset names without
 // documenting the exact limit, and a rejected staging name would repeat.
 const maxAssetName = 255
@@ -611,12 +626,20 @@ const maxAssetName = 255
 // stagedAssetName is random, never derived from content or a canonical name
 // alone: ownership comes from the journal entry written before the upload.
 func stagedAssetName(name string, existing map[string]asset) (string, error) {
+	// A legal name of up to maxAssetName bytes must still replicate: when the
+	// suffix would not fit, stage under the bounded name instead. The rename
+	// later publishes the original name either way.
+	bounded := len(name)+len(stagedSuffix)+hex.EncodedLen(4) > maxAssetName
 	for i := 0; i < 8; i++ {
 		var b [4]byte
 		if _, err := rand.Read(b[:]); err != nil {
 			return "", fmt.Errorf("generate staging name: %w", err)
 		}
-		candidate := name + stagedSuffix + hex.EncodeToString(b[:])
+		h := hex.EncodeToString(b[:])
+		candidate := name + stagedSuffix + h
+		if bounded {
+			candidate = boundedStaging + h
+		}
 		// A free name before the upload is part of the ownership proof: a
 		// conflict on a name that was already taken is not our asset.
 		if _, taken := existing[candidate]; !taken {
@@ -912,7 +935,20 @@ func getAll[T any](r *replicator, s side, path string) ([]T, error) {
 		if len(match) == 0 {
 			return all, nil
 		}
-		path = match[1]
+		next := match[1]
+		u, err := url.Parse(next)
+		if err != nil {
+			return nil, fmt.Errorf("pagination next link %q: %w", next, err)
+		}
+		// Relative paths stay on the current host; an absolute (or
+		// protocol-relative) URL must still be GitHub or the authenticated
+		// GET would be issued to a host we never intended to call.
+		if u.IsAbs() || u.Host != "" {
+			if u.Scheme != "https" || (u.Host != "github.com" && u.Host != "api.github.com") {
+				return nil, fmt.Errorf("%w: %q (scheme %q, host %q)", errOffHostLink, next, u.Scheme, u.Host)
+			}
+		}
+		path = next
 	}
 }
 

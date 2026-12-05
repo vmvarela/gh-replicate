@@ -98,6 +98,38 @@ func TestPagination(t *testing.T) {
 	}
 }
 
+// An absolute next link must stay on GitHub: go-gh passes it through as the
+// request URL, so an off-host link would steer authenticated GETs elsewhere.
+func TestPaginationRejectsOffHostNext(t *testing.T) {
+	server := fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Link", `<https://evil.example/next?page=2>; rel="next"`)
+		fmt.Fprint(w, `[{"name":"first"}]`)
+	})
+	u, _ := url.Parse(server)
+	// Record the URL before the transport rewrites the host to the fake
+	// server, so a request actually aimed at evil.example is visible here.
+	var seen []string
+	transport := transportFunc(func(req *http.Request) (*http.Response, error) {
+		seen = append(seen, req.URL.String())
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme, clone.URL.Host = u.Scheme, u.Host
+		return http.DefaultTransport.RoundTrip(clone)
+	})
+	opts := api.ClientOptions{Host: "github.com", AuthToken: "test-token", Transport: transport, Timeout: time.Second}
+	client, err := api.NewRESTClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &replicator{source: side{client: client}, ctx: context.Background(), timeout: time.Minute}
+
+	if _, err := getAll[label](r, r.source, "first"); err == nil || !strings.Contains(err.Error(), "evil.example") {
+		t.Fatalf("off-host next link was not rejected: %v", err)
+	}
+	if len(seen) != 1 || strings.Contains(seen[0], "evil.example") {
+		t.Fatalf("requests issued: %v, want only the first page", seen)
+	}
+}
+
 func TestLatestExplicitAndLast(t *testing.T) {
 	var requests []map[string]any
 	r := fakeAPI(t, func(w http.ResponseWriter, req *http.Request) {

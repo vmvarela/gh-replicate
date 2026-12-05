@@ -156,3 +156,38 @@ func TestSameAsset(t *testing.T) {
 		t.Fatal("matching digests")
 	}
 }
+
+func TestStagedAssetName(t *testing.T) {
+	// A short name keeps carrying the suffix so the staged copy stays recognizable.
+	short, err := stagedAssetName("binary", nil)
+	if err != nil || !strings.HasPrefix(short, "binary"+stagedSuffix) {
+		t.Fatalf("staged name %q, err %v, want the suffix embedded", short, err)
+	}
+	if len(short) > maxAssetName {
+		t.Fatalf("staged name %q is %d bytes, over %d", short, len(short), maxAssetName)
+	}
+
+	// Names of 240 and 255 bytes are legal source names: appending the suffix
+	// would exceed the limit, so the bounded name must be used instead, and it
+	// must still be unique against names already on the release.
+	for _, n := range []int{240, 255} {
+		name := strings.Repeat("a", n)
+		staged, err := stagedAssetName(name, nil)
+		if err != nil {
+			t.Fatalf("%d: %v", n, err)
+		}
+		if len(staged) > maxAssetName {
+			t.Fatalf("%d: staged name is %d bytes, over %d", n, len(staged), maxAssetName)
+		}
+		again, err := stagedAssetName(name, map[string]asset{staged: {}})
+		if err != nil {
+			t.Fatalf("%d: retry: %v", n, err)
+		}
+		if again == staged {
+			t.Fatalf("%d: staged name %q was reused", n, staged)
+		}
+		if len(again) > maxAssetName {
+			t.Fatalf("%d: retried staged name is %d bytes, over %d", n, len(again), maxAssetName)
+		}
+	}
+}

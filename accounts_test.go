@@ -213,3 +213,21 @@ func TestDisableDestinationActions(t *testing.T) {
 		})
 	}
 }
+
+// A cancelled push cancels the run context; the restore must still reach the
+// destination or a SIGTERM would leave Actions disabled forever.
+func TestEnableActionsAfterCancelledContext(t *testing.T) {
+	server, _, _, actionBodies := fakeGitHubAPI(t, nil, true, "main", false)
+	side := fakeSide(t, server, "token")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := &replicator{source: side, target: side, ctx: ctx, timeout: time.Minute}
+
+	out := captureStderr(t, func() { r.enableActions("bob/project-replica") })
+	if len(*actionBodies) != 1 || (*actionBodies)[0] != "{\"enabled\":true}\n" {
+		t.Fatalf("action PUT bodies: %#v (output %q)", *actionBodies, out)
+	}
+	if !strings.Contains(out, "Re-enabled GitHub Actions") {
+		t.Fatalf("missing restore confirmation in %q", out)
+	}
+}
