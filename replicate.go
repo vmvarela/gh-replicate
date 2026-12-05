@@ -468,6 +468,10 @@ func (r *replicator) syncGit(source, target string) error {
 	if err != nil {
 		return err
 	}
+	if len(refs) == 0 {
+		fmt.Fprintln(os.Stderr, "  Source has no branches or tags; nothing to push.")
+		return nil
+	}
 	inv, big, err := r.inventoryLFS(aux.Dir, refs)
 	if err != nil {
 		return err

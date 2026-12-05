@@ -117,6 +117,38 @@ func TestSyncGitLifecycle(t *testing.T) {
 	sync() // A failed fetch must also release the lock.
 }
 
+func TestSyncGitEmptySourceDoesNotPush(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source.git")
+	destination := filepath.Join(root, "destination.git")
+	gitTest(t, root, "init", "--bare", source)
+	gitTest(t, root, "init", "--bare", destination)
+
+	seamStub(t)
+	gitRemote = func(repo string) string {
+		if repo == sourceRepo {
+			return source
+		}
+		return destination
+	}
+	var methods []string
+	s := fakeSide(t, fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		methods = append(methods, req.Method+" "+req.URL.Path)
+		fmt.Fprint(w, `{"enabled":true}`)
+	}), "token")
+	r := &replicator{source: s, target: s, ctx: context.Background(), timeout: time.Minute}
+
+	if err := r.syncGit(sourceRepo, targetRepo); err != nil {
+		t.Fatalf("syncGit on empty source: %v", err)
+	}
+	if refs := gitRefs(t, destination); refs != "" {
+		t.Fatalf("destination gained refs: %s", refs)
+	}
+	if len(methods) != 0 {
+		t.Fatalf("unexpected API calls: %v", methods)
+	}
+}
+
 func TestLFSHistoryAndObsoleteCache(t *testing.T) {
 	dir := t.TempDir()
 	gitTest(t, dir, "init", "-b", "main")
