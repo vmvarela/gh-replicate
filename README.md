@@ -91,6 +91,18 @@ Both flags are optional and independent; without them the active account is used
 - **Retries are bounded.** Read requests retry twice for selected transient failures and short rate limits; write requests are never replayed automatically, so rerun instead.
 - **`--timeout 30m` applies per Git command or HTTP request**, not to the whole replication. Raise it for large repositories or assets. Ctrl-C cancels pending work.
 
+### Recovering after an interrupted run
+
+1. Check that `SOURCE` and `TARGET` are in the intended direction; matching refs are overwritten from the source, while destination-only refs are kept.
+2. Inspect the planned changes before retrying:
+
+   ```sh
+   gh replicate --dry-run OWNER/SOURCE OWNER/DESTINATION
+   ```
+
+3. Review warnings, especially about unsynchronized metadata or staged release assets.
+4. If the plan is correct, rerun the same replication command. Refs, releases and metadata are not a single atomic transaction, so an interrupted run can leave partial changes; retrying may complete the replication.
+
 ## Local cache
 
 A per-destination lock lives under your OS user cache directory (`gh-replicate/git-v1`) so a second run into the same destination fails with the lock path until the first exits, whatever names the runs use for it. Source history is no longer reused across runs: each run copies into a fresh, private, temporary repository with its own configuration, so no partial state is ever reused. Cleanup is best effort — a hard kill (SIGKILL) can leave a temporary directory behind — and a failed LFS upload can leave objects on the destination without new refs. You can delete the cache directory while no replication is running.
